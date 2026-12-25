@@ -26,12 +26,7 @@ class EagerPending implements PendingEntry {
   private _connection: RelayConnection;
   onclose?: () => void;
 
-  static async create(mcpRelayUrl: string, protocolVersion: number): Promise<EagerPending> {
-    const connection = await openRelayConnection(mcpRelayUrl, protocolVersion);
-    return new EagerPending(connection);
-  }
-
-  private constructor(connection: RelayConnection) {
+  constructor(connection: RelayConnection) {
     this._connection = connection;
     this._connection.onclose = () => this.onclose?.();
   }
@@ -46,10 +41,10 @@ class EagerPending implements PendingEntry {
 }
 
 class DeferredPending implements PendingEntry {
-  constructor(private _mcpRelayUrl: string, private _protocolVersion: number) {}
+  constructor(private _open: () => Promise<RelayConnection>) {}
 
   async connect(): Promise<RelayConnection> {
-    return openRelayConnection(this._mcpRelayUrl, this._protocolVersion);
+    return this._open();
   }
 
   close(_reason: string): void {
@@ -58,6 +53,10 @@ class DeferredPending implements PendingEntry {
 
 export class PendingConnections {
   private _map = new Map<number, PendingEntry>();
+  // The page that may connect to each relay. A relay accepts one connection in its lifetime, but
+  // after a slow cold start both the first page and the relay's recovery page can be live. Without
+  // an owner, one of them could close the other while the relay is already bound to it.
+  private _owners = new Map<string, { tabId: number, connected?: Promise<boolean> }>();
 
   constructor() {
     chrome.tabs.onRemoved.addListener(this._onTabRemoved.bind(this));
@@ -67,11 +66,12 @@ export class PendingConnections {
   // v2 records only the descriptor; the WS opens lazily in `take` once the
   // user clicks Allow.
   async create(selectorTabId: number, mcpRelayUrl: string, protocolVersion: number): Promise<void> {
+    const open = () => this._open(selectorTabId, mcpRelayUrl, protocolVersion);
     if (protocolVersion !== 1) {
-      this._map.set(selectorTabId, new DeferredPending(mcpRelayUrl, protocolVersion));
+      this._map.set(selectorTabId, new DeferredPending(open));
       return;
     }
-    const entry = await EagerPending.create(mcpRelayUrl, protocolVersion);
+    const entry = new EagerPending(await open());
     entry.onclose = () => {
       if (this._map.get(selectorTabId) !== entry)
         return;
@@ -87,6 +87,29 @@ export class PendingConnections {
       return undefined;
     this._map.delete(selectorTabId);
     return entry.connect();
+  }
+
+  // Makes the relay's recovery page the owner, so that the other pages can be closed safely.
+  // Returns false if another page has already connected.
+  async takeOver(selectorTabId: number, mcpRelayUrl: string): Promise<boolean> {
+    const owner = this._owners.get(mcpRelayUrl);
+    if (owner && owner.tabId !== selectorTabId && await owner.connected)
+      return false;
+    this._owners.set(mcpRelayUrl, { tabId: selectorTabId });
+    return true;
+  }
+
+  private async _open(selectorTabId: number, mcpRelayUrl: string, protocolVersion: number): Promise<RelayConnection> {
+    const owner = this._owners.get(mcpRelayUrl);
+    if (owner && owner.tabId !== selectorTabId)
+      throw new Error('Another page is connecting this client');
+    const connection = openRelayConnection(mcpRelayUrl, protocolVersion);
+    const connected = connection.then(() => true, () => {
+      this._owners.delete(mcpRelayUrl);
+      return false;
+    });
+    this._owners.set(mcpRelayUrl, { tabId: selectorTabId, connected });
+    return connection;
   }
 
   private _onTabRemoved(tabId: number): void {

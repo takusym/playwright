@@ -27,6 +27,7 @@ let reloads: number[];
 let extensionReloads: number;
 let checks: number;
 let onQuery: (check: number) => void;
+let onReload: () => Promise<void>;
 let reloadBlockedConnectPages: () => Promise<void>;
 
 beforeEach(async () => {
@@ -35,6 +36,7 @@ beforeEach(async () => {
   reloads = [];
   extensionReloads = 0;
   onQuery = () => {};
+  onReload = async () => {};
   const event = { addListener() {} };
   (globalThis as any).chrome = {
     runtime: { id: 'test', onMessage: event, reload: () => extensionReloads++,
@@ -49,7 +51,10 @@ beforeEach(async () => {
         onQuery(++checks);
         return tabs.map(tab => ({ ...tab }));
       },
-      reload: async (id: number) => { reloads.push(id); },
+      reload: (id: number) => {
+        reloads.push(id);
+        return onReload();
+      },
     },
   };
   // Run the delayed checks right away.
@@ -105,4 +110,11 @@ test('a failing check does not reject and does not stop later checks', async () 
   };
   await reloadBlockedConnectPages();
   expect(reloads).toEqual([1]);
+});
+
+test('a tab that is closed during the check does not affect the other tabs', async () => {
+  tabs = [{ id: 1, url: later(), status: 'complete' }, { id: 2, url: later(), status: 'complete' }];
+  onReload = async () => { throw new Error('No tab with id'); };
+  await reloadBlockedConnectPages();
+  expect(reloads).toEqual([1, 2]);
 });

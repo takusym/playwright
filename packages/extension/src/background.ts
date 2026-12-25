@@ -74,7 +74,7 @@ export async function reloadBlockedConnectPages(): Promise<void> {
         if (id === undefined || loadedTabIds.has(id) || reloaded.has(id))
           continue;
         reloaded.add(id);
-        await chrome.tabs.reload(id).catch(() => {});
+        void chrome.tabs.reload(id).catch(() => {}); // The tab may be closed already.
       }
     } catch (error: any) {
       debugLog('Error reloading blocked connect pages:', error);
@@ -123,10 +123,7 @@ export class PlaywrightExtension {
   private _onMessage(message: PageMessage, sender: chrome.runtime.MessageSender, sendResponse: (response: any) => void) {
     switch (message.type) {
       case 'connectionRequested':
-        (async () => {
-          if (message.recoveryAttempt) await this._retireSupersededPages(sender);
-          await this._pendingConnections.create(sender.tab!.id!, message.mcpRelayUrl, message.protocolVersion);
-        })().then(
+        this._requestConnection(message, sender.tab!.id!, sender).then(
             () => sendResponse({ success: true }),
             (error: any) => sendResponse({ success: false, error: error.message }));
         return true;
@@ -167,6 +164,19 @@ export class PlaywrightExtension {
     }
   }
 
+  private async _requestConnection(message: PageMessage & { type: 'connectionRequested' }, tabId: number, sender: chrome.runtime.MessageSender): Promise<void> {
+    if (message.recoveryAttempt) {
+      // The first page can connect right before the recovery page gets here. The relay is bound to
+      // the first page then and would refuse this one.
+      if (!await this._pendingConnections.takeOver(tabId, message.mcpRelayUrl)) {
+        await this._closeUnlessNavigated(tabId, sender.url);
+        throw new Error('Already connected through another page');
+      }
+      await this._retireSupersededPages(sender);
+    }
+    await this._pendingConnections.create(tabId, message.mcpRelayUrl, message.protocolVersion);
+  }
+
   // The single worker coordinates recovery within this profile. It never reloads
   // itself or touches live groups: only sibling connect pages for the same relay
   // attempt can be retired. A different lane/attempt is outside this ownership.
@@ -182,9 +192,14 @@ export class PlaywrightExtension {
       const other = new URL(tab.url);
       if (other.protocol !== current.protocol || other.host !== current.host || other.pathname !== current.pathname
           || other.searchParams.get('attempt') !== attempt || other.searchParams.get('mcpRelayUrl') !== relay) return;
-      const latest = await chrome.tabs.get(tab.id).catch(() => undefined);
-      if (latest?.url === tab.url) await chrome.tabs.remove(tab.id).catch(() => {});
+      await this._closeUnlessNavigated(tab.id, tab.url);
     }));
+  }
+
+  private async _closeUnlessNavigated(tabId: number, url: string | undefined): Promise<void> {
+    const latest = await chrome.tabs.get(tabId).catch(() => undefined);
+    if (latest?.url === url)
+      await chrome.tabs.remove(tabId).catch(() => {});
   }
 
   private async _connectTab(selectorTabId: number, tab: chrome.tabs.Tab & { id: number }, clientName: string | undefined, connectUrl: string | undefined, pickedByUser: boolean): Promise<void> {

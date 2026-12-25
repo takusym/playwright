@@ -40,6 +40,30 @@ test(`connect page blocked before the extension was enabled is reloaded`, async 
   });
 });
 
+// The first page is reloaded and the relay opens its recovery page at about the same time. The relay
+// accepts one connection, so closing the page that is getting it would end the session.
+test(`recovery page gives way to the first page while that one is connecting`, async ({ browserWithExtension, server, protocolVersion }) => {
+  const browserContext = await browserWithExtension.launch();
+  const firstPage = await browserContext.newPage();
+  await firstPage.goto(`chrome-extension://${extensionId}/status.html`);
+  const [, token] = (await firstPage.locator('.auth-token-code').textContent())!.split('=');
+
+  // Stands in for the relay and holds back the first connection until the recovery page is there.
+  const upgrade = server.waitForUpgrade();
+  const connection = server.waitForWebSocket();
+  const params = new URLSearchParams({ mcpRelayUrl: `ws://127.0.0.1:${server.PORT}/relay`, protocolVersion: String(protocolVersion), token, client: '{"name":"test"}', attempt: '00000000-0000-4000-8000-000000000001' });
+  await firstPage.goto(`chrome-extension://${extensionId}/connect.html?${params}`);
+  const { doUpgrade } = await upgrade;
+  const recoveryPage = await browserContext.newPage();
+  await recoveryPage.goto(`chrome-extension://${extensionId}/connect.html?${params}&recoveryAttempt=1`);
+  await expect(recoveryPage.getByText('is trying to connect')).toBeVisible();
+  doUpgrade();
+
+  await expect(firstPage.getByText('"test" connected.')).toBeVisible();
+  await expect.poll(() => recoveryPage.isClosed()).toBe(true);
+  expect((await connection).readyState).toBe(1 /* OPEN */);
+});
+
 test(`connect page waiting for approval is not reloaded when the worker restarts`, async ({ browserWithExtension }) => {
   const browserContext = await browserWithExtension.launch();
   const connectPage = await browserContext.newPage();

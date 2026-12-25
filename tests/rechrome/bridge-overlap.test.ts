@@ -1,0 +1,167 @@
+/**
+ * Copyright (c) Microsoft Corporation.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+import { beforeEach, expect, test } from 'bun:test';
+
+// After a slow cold start the reloaded first page and the relay's recovery page can be live at the
+// same time. The relay accepts one connection, so closing the page that has it ends the session.
+const relay = 'ws://127.0.0.1:12345/extension/relay';
+const connect = (query = '') => `chrome-extension://test/connect.html?attempt=00000000-0000-4000-8000-000000000001&mcpRelayUrl=${encodeURIComponent(relay)}${query}`;
+const first = { id: 1, windowId: 1, url: connect() };
+const recovery = { id: 2, windowId: 1, url: connect('&recoveryAttempt=1') };
+
+class FakeWebSocket {
+  static OPEN = 1;
+  readyState = 0;
+  onopen?: () => void;
+  onerror?: () => void;
+  onclose?: () => void;
+  constructor() { sockets.push(this); }
+  accept() {
+    this.readyState = FakeWebSocket.OPEN;
+    this.onopen?.();
+  }
+  send() {}
+  close() {
+    this.readyState = 3;
+    this.onclose?.();
+  }
+}
+
+let sockets: FakeWebSocket[];
+let openTabs: number[];
+let navigated: Map<number, string>;
+let beforeRemove: () => Promise<void>;
+let request: (tab: typeof first, protocolVersion?: number) => Promise<{ success: boolean }>;
+let allow: (tab: typeof first) => Promise<{ success: boolean }>;
+
+const settle = () => new Promise(resolve => setTimeout(resolve, 0));
+const requestAndAllow = async (tab: typeof first, protocolVersion: number) => {
+  const response = await request(tab, protocolVersion);
+  return response.success ? await allow(tab) : response;
+};
+
+beforeEach(async () => {
+  sockets = [];
+  openTabs = [1, 2];
+  navigated = new Map();
+  beforeRemove = async () => {};
+  const tabs = [first, recovery];
+  const event = () => ({ addListener() {}, removeListener() {} });
+  const removedListeners = new Set<(tabId: number) => void>();
+  const messageListeners: ((message: any, sender: any, sendResponse: (response: any) => void) => void)[] = [];
+  (globalThis as any).WebSocket = FakeWebSocket;
+  (globalThis as any).chrome = {
+    runtime: { id: 'test', getURL: (p: string) => 'chrome-extension://test/' + p, ContextType: { TAB: 'TAB' },
+      getContexts: async () => [{ tabId: 1 }, { tabId: 2 }],
+      onMessage: { addListener: (listener: any) => messageListeners.push(listener) },
+    },
+    action: { onClicked: event() },
+    debugger: { onEvent: event(), onDetach: event() },
+    tabGroups: { query: async () => [] },
+    windows: { update: async () => {} },
+    tabs: { onCreated: event(), onUpdated: event(), update: async () => {},
+      onRemoved: { addListener: (listener: any) => removedListeners.add(listener), removeListener: (listener: any) => removedListeners.delete(listener) },
+      query: async () => tabs.filter(tab => openTabs.includes(tab.id)),
+      get: async (id: number) => openTabs.includes(id) ? { id, url: navigated.get(id) ?? tabs.find(tab => tab.id === id)!.url } : Promise.reject(new Error('No tab with id')),
+      remove: async (id: number) => {
+        await beforeRemove();
+        openTabs = openTabs.filter(openTab => openTab !== id);
+        for (const listener of removedListeners)
+          listener(id);
+      },
+    },
+  };
+  const { PlaywrightExtension } = await import('../../packages/extension/src/background');
+  messageListeners.length = 0;
+  new PlaywrightExtension();
+  const send = (tab: typeof first, message: any) => new Promise<any>(resolve => messageListeners[0](message, { tab, url: tab.url }, resolve));
+  request = (tab, protocolVersion = 2) => send(tab, { type: 'connectionRequested', mcpRelayUrl: relay, protocolVersion, recoveryAttempt: tab === recovery });
+  allow = tab => send(tab, { type: 'connectToTab', clientName: 'test' });
+});
+
+for (const protocolVersion of [1, 2]) {
+  test(`v${protocolVersion}: the recovery page gives way to a first page that is connecting`, async () => {
+    const firstPage = requestAndAllow(first, protocolVersion);
+    await settle();
+    expect(sockets.length).toBe(1);
+    const recoveryPage = requestAndAllow(recovery, protocolVersion);
+    await settle();
+    expect(openTabs).toEqual([1, 2]);
+    sockets[0].accept();
+    expect((await firstPage).success).toBe(true);
+    expect((await recoveryPage).success).toBe(false);
+    expect(openTabs).toEqual([1]);
+    expect(sockets.length).toBe(1);
+    expect(sockets[0].readyState).toBe(FakeWebSocket.OPEN);
+  });
+
+  test(`v${protocolVersion}: the recovery page connects if the first page fails to`, async () => {
+    const firstPage = requestAndAllow(first, protocolVersion);
+    await settle();
+    const recoveryPage = requestAndAllow(recovery, protocolVersion);
+    await settle();
+    sockets[0].onerror!();
+    expect((await firstPage).success).toBe(false);
+    await settle();
+    expect(sockets.length).toBe(2);
+    sockets[1].accept();
+    expect((await recoveryPage).success).toBe(true);
+    expect(openTabs).toEqual([2]);
+  });
+}
+
+test('the first page cannot connect while the recovery page is closing it', async () => {
+  expect((await request(first)).success).toBe(true);
+  let finishRemove!: () => void;
+  beforeRemove = () => new Promise<void>(resolve => finishRemove = resolve);
+  const takeOver = request(recovery);
+  await settle();
+  expect(openTabs).toEqual([1, 2]);
+  expect((await allow(first)).success).toBe(false);
+  expect(sockets.length).toBe(0);
+
+  finishRemove();
+  expect((await takeOver).success).toBe(true);
+  const connected = allow(recovery);
+  await settle();
+  sockets[0].accept();
+  expect((await connected).success).toBe(true);
+  expect(openTabs).toEqual([2]);
+});
+
+test('a recovery page that is not needed is not closed once it has navigated', async () => {
+  const firstPage = requestAndAllow(first, 2);
+  await settle();
+  const recoveryPage = request(recovery);
+  navigated.set(2, 'https://example.com/');
+  sockets[0].accept();
+  expect((await firstPage).success).toBe(true);
+  expect((await recoveryPage).success).toBe(false);
+  expect(openTabs).toEqual([1, 2]);
+});
+
+test('another page can connect after the first page failed to', async () => {
+  const duplicate = { ...first, id: 3 };
+  const firstPage = requestAndAllow(first, 2);
+  await settle();
+  sockets[0].onerror!();
+  expect((await firstPage).success).toBe(false);
+  const duplicatePage = requestAndAllow(duplicate, 2);
+  await settle();
+  sockets[1].accept();
+  expect((await duplicatePage).success).toBe(true);
+});
