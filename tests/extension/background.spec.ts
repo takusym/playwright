@@ -119,7 +119,7 @@ test('the connect page goes behind at once, whether it gets anywhere or not', as
   // The user goes there to see what it says, and stays.
   await page.bringToFront();
   expect(await front()).toEqual(['connect', 'observer']);
-  expect(String(await opening)).toContain('Extension connection timeout');
+  expect(String(await opening)).toContain('Extension disconnected before initialization: Invalid token provided.');
 });
 
 test('what a page of the session opens stays in the background too, unless the user watches that page', async ({ browserWithExtension, cli, server }) => {

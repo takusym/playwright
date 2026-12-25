@@ -15,8 +15,9 @@ Modified by rechrome contributors:
   `src/relayConnection.ts`: concurrent clients, client tab groups, shorter titles,
   recovery from stalled relay connections, whose tab is whose, and why a connection ends.
 - `src/protocolHandlers.ts`: says when the client opens or closes a tab.
-- `src/ui/connect.tsx`: client name forwarding on token-bypass connections and
-  recovery from a stalled extension service worker.
+- `src/ui/connect.tsx`: client name forwarding on token-bypass connections,
+  recovery from a stalled extension service worker, and reporting of definite
+  errors to the waiting client.
 - `vite.config.mts`, `vite.sw.config.mts`: ship licensing documents and retain
   modification notices in generated bundles through `licensePlugin.ts`.
 

@@ -47,13 +47,19 @@ export async function createExtensionBrowser(channel: string, executablePath: st
   const relay = new CDPRelayServer(httpServer, channel, executablePath);
   debugLogger(`CDP relay server started, extension endpoint: ${relay.extensionEndpoint()}.`);
 
+  const stopRelay = () => {
+    relay.stop();
+    httpServer.close();
+  };
+
   try {
     await relay.establishExtensionConnection(clientName);
     const browser = await playwright.chromium.connectOverCDP(relay.cdpEndpoint(), { isLocal: true, timeout: 0 });
+    // The relay serves a single connection, do not keep it listening afterwards.
+    browser.once('disconnected', stopRelay);
     return { browser, extensionSession: relay };
   } catch (error) {
-    relay.stop();
-    httpServer.close();
+    stopRelay();
     throw error;
   }
 }

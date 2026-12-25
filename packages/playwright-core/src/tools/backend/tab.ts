@@ -336,6 +336,8 @@ export class Tab extends EventEmitter<TabEventsInterface> {
     const waitUntil = requested === 'none' ? 'commit' : requested;
     const timeoutOptions = options?.timeout !== undefined ? { timeout: options.timeout } : this.navigationTimeoutOptions;
 
+    const startTime = Date.now();
+
     const { promise: downloadEvent, abort: abortDownloadEvent } = eventWaiter<playwright.Download>(this.page, 'download', 3000);
     try {
       await this.page.goto(url, { waitUntil, ...timeoutOptions });
@@ -361,8 +363,11 @@ export class Tab extends EventEmitter<TabEventsInterface> {
     if (requested === 'none' || requested === 'commit')
       return;
 
-    // Cap load event to 5 seconds, the page is operational at this point.
-    await this.waitForLoadState('load', { timeout: 5000 });
+    // Cap load event to 5 seconds, the page is operational at this point. An explicit
+    // timeout covers the whole navigation, so only its remainder is left for `load`.
+    // Zero means no timeout, both for the caller and for waitForLoadState.
+    const remaining = options?.timeout ? Math.max(1, options.timeout - (Date.now() - startTime)) : Infinity;
+    await this.waitForLoadState('load', { timeout: Math.min(5000, remaining) });
   }
 
   async consoleMessageCount(): Promise<{ total: number, errors: number, warnings: number }> {

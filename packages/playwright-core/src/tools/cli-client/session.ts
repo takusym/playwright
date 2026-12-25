@@ -28,6 +28,9 @@ import { resolveSessionName } from './registry';
 import type { SessionConfig, ClientInfo, SessionFile } from './registry';
 import type { MinimistArgs } from './minimist';
 
+const maxErrLogAge = 7 * 24 * 60 * 60 * 1000;
+const errLogPattern = /^(.+)-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\.err$/;
+
 export class Session {
   readonly name: string;
   readonly config: SessionConfig;
@@ -119,6 +122,7 @@ export class Session {
     const sessionName = resolveSessionName(cliArgs.session as string);
     const errLog = path.join(clientInfo.daemonProfilesDir, sessionName + '-' + randomUUID() + '.err');
     const err = fs.openSync(errLog, 'wx', 0o600);
+    void pruneErrLogs(clientInfo.daemonProfilesDir).catch(() => {});
 
     const args = [
       cliPath,
@@ -218,6 +222,42 @@ export class Session {
   async deleteSessionConfig() {
     await fs.promises.rm(this._sessionFile.file).catch(() => {});
   }
+}
+
+// Removes week-old stderr logs. A running daemon keeps its log open as stderr,
+// so logs of the sessions that still accept connections are preserved.
+async function pruneErrLogs(daemonDir: string): Promise<void> {
+  const inUse = new Map<string, boolean>();
+  for (const name of await fs.promises.readdir(daemonDir)) {
+    const sessionName = name.match(errLogPattern)?.[1];
+    if (!sessionName)
+      continue;
+    const file = path.join(daemonDir, name);
+    const stat = await fs.promises.stat(file).catch(() => undefined);
+    if (!stat || Date.now() - stat.mtimeMs <= maxErrLogAge)
+      continue;
+    if (!inUse.has(sessionName))
+      inUse.set(sessionName, await mayBeRunning(path.join(daemonDir, sessionName + '.session')));
+    if (!inUse.get(sessionName))
+      await fs.promises.unlink(file).catch(() => {});
+  }
+}
+
+// Unlike Session.canConnect(), leaves the socket file in place upon failure.
+async function mayBeRunning(sessionFile: string): Promise<boolean> {
+  let socketPath: string;
+  try {
+    socketPath = JSON.parse(await fs.promises.readFile(sessionFile, 'utf-8')).socketPath;
+  } catch (e: any) {
+    return e.code !== 'ENOENT';
+  }
+  return await new Promise(resolve => {
+    const socket = net.createConnection(socketPath, () => {
+      socket.destroy();
+      resolve(true);
+    });
+    socket.on('error', (e: any) => resolve(e.code !== 'ENOENT' && e.code !== 'ECONNREFUSED'));
+  });
 }
 
 class SocketConnectionClient {

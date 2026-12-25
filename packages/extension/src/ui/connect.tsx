@@ -52,6 +52,16 @@ async function sendMessageWithTimeout(message: unknown, simulateHang = false): P
   }
 }
 
+// Tells the waiting client why this page will never connect, by opening the relay
+// connection and closing it right away. Only for errors that a retry cannot fix, and
+// only with a fixed reason. Protocol v1 has already opened its connection by then.
+function rejectClient(relayUrl: string, protocolVersion: number, reason: string) {
+  if (protocolVersion < 2)
+    return;
+  const socket = new WebSocket(relayUrl);
+  socket.onopen = () => socket.close(1000, reason);
+}
+
 const ConnectApp: React.FC = () => {
   const [tabs, setTabs] = useState<chrome.tabs.Tab[]>([]);
   const [status, setStatus] = useState<Status | null>(null);
@@ -94,6 +104,9 @@ const ConnectApp: React.FC = () => {
         return;
       }
 
+      const parsedVersion = parseInt(params.get('protocolVersion') ?? '', 10);
+      const requestedVersion = isNaN(parsedVersion) ? 1 : parsedVersion;
+
       let info = 'unknown';
       try {
         const client = JSON.parse(params.get('client') || '{}');
@@ -105,11 +118,10 @@ const ConnectApp: React.FC = () => {
         });
       } catch (e) {
         setStatus({ type: 'error', message: 'Failed to parse client version.' });
+        rejectClient(relayUrl, requestedVersion, 'Failed to parse client version.');
         return;
       }
 
-      const parsedVersion = parseInt(params.get('protocolVersion') ?? '', 10);
-      const requestedVersion = isNaN(parsedVersion) ? 1 : parsedVersion;
       if (requestedVersion > SUPPORTED_PROTOCOL_VERSION) {
         const extensionVersion = chrome.runtime.getManifest().version;
         setShowTabList(false);
@@ -119,6 +131,7 @@ const ConnectApp: React.FC = () => {
             extensionVersion,
           }
         });
+        rejectClient(relayUrl, requestedVersion, 'Client requires newer extension version.');
         return;
       }
       // The background decides per protocolVersion: v1 opens the relay WS
@@ -155,6 +168,7 @@ const ConnectApp: React.FC = () => {
       }
       if (token) {
         setError('Invalid token provided.');
+        rejectClient(relayUrl, requestedVersion, 'Invalid token provided.');
         return;
       }
 

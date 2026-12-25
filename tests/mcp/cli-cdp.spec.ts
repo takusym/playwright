@@ -15,11 +15,15 @@
  */
 
 import fs from 'fs';
+import path from 'path';
 import { test, expect, daemonFolder } from './cli-fixtures';
 
 test.describe.configure({
   retries: 1,
 });
+
+// The err log is unique per launch: `<session>-<uuid>.err`.
+const errLog = (session: string) => expect.stringMatching(new RegExp(`^${session}-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\\.err$`));
 
 test('connect by channel name error', async ({ cli }) => {
   const { error } = await cli('attach', '--cdp=chrome-dev');
@@ -33,8 +37,8 @@ test('attach --cdp=<channel> defaults session name to the channel', async ({ cli
   const folder = await daemonFolder();
   expect(folder).toBeTruthy();
   const files = await fs.promises.readdir(folder!);
-  expect(files).toContain('chrome-dev.err');
-  expect(files).not.toContain('default.err');
+  expect(files).toContainEqual(errLog('chrome-dev'));
+  expect(files).not.toContainEqual(errLog('default'));
 });
 
 test('explicit --session wins over --cdp=<channel>', async ({ cli }) => {
@@ -42,8 +46,34 @@ test('explicit --session wins over --cdp=<channel>', async ({ cli }) => {
   const folder = await daemonFolder();
   expect(folder).toBeTruthy();
   const files = await fs.promises.readdir(folder!);
-  expect(files).toContain('explicit.err');
-  expect(files).not.toContain('chrome-dev.err');
+  expect(files).toContainEqual(errLog('explicit'));
+  expect(files).not.toContainEqual(errLog('chrome-dev'));
+});
+
+test('starting a daemon prunes week-old err logs of sessions that are not running', async ({ cli, server }) => {
+  await cli('open', server.HELLO_WORLD);
+  const folder = (await daemonFolder())!;
+  const [runningLog] = (await fs.promises.readdir(folder)).filter(file => file.endsWith('.err'));
+  expect(runningLog).toEqual(errLog('default'));
+
+  const day = 24 * 60 * 60 * 1000;
+  const createLog = async (name: string, age: number) => {
+    await fs.promises.writeFile(path.join(folder, name), 'boom');
+    await fs.promises.utimes(path.join(folder, name), new Date(), new Date(Date.now() - age));
+  };
+  const uuid = '00000000-0000-4000-8000-00000000000';
+  await createLog(`gone-${uuid}1.err`, 8 * day);
+  await createLog(`gone-${uuid}2.err`, 6 * day);
+  await createLog('unrelated.err', 8 * day);
+  await fs.promises.utimes(path.join(folder, runningLog), new Date(), new Date(Date.now() - 8 * day));
+
+  await cli('attach', '--cdp=chrome-dev');
+  await expect.poll(() => fs.promises.readdir(folder)).not.toContain(`gone-${uuid}1.err`);
+  const files = await fs.promises.readdir(folder);
+  expect(files).toContain(`gone-${uuid}2.err`);
+  expect(files).toContain('unrelated.err');
+  expect(files).toContain(runningLog);
+  expect((await cli('eval', '() => document.title')).output).toContain('Title');
 });
 
 test('attach via cdp URL keeps the default session', async ({ cdpServer, cli, server }) => {
