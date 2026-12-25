@@ -77,6 +77,22 @@ test('open --wait none returns without waiting for the page to settle', async ({
   expect(output).not.toContain('Timeout');
 });
 
+test('goto --timeout bounds the wait for the load event', async ({ cli, server }) => {
+  server.setRoute('/hang.png', () => {}); // never responds -> `load` never fires
+  server.setContent('/', `<title>Never loads</title><body>hi<img src='/hang.png'></body>`, 'text/html');
+  await cli('open');
+
+  const goto = async (...args: string[]) => {
+    const start = Date.now();
+    const { output } = await cli('goto', ...args, server.PREFIX);
+    expect(output).toContain('- Page Title: Never loads');
+    return Date.now() - start;
+  };
+  expect(await goto('--timeout', '1000')).toBeLessThan(5000);
+  // Zero means no timeout, so the default 5 second cap applies.
+  expect(await goto('--timeout', '0')).toBeGreaterThanOrEqual(5000);
+});
+
 test('goto --wait networkidle --timeout fails fast without tearing down the session', async ({ cli, server }) => {
   neverIdle(server);
   await cli('open', server.PREFIX);

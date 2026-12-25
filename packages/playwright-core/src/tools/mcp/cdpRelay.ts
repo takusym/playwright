@@ -79,7 +79,7 @@ type CDPResponse = CDPMessage;
 // rechrome: what the session process needs from the relay beyond CDP. The extension closes the tabs
 // it opened for the session, and the way its connection ended says why the session did.
 export type ExtensionInfo = { version?: string, graceMs?: number, tookBack?: number };
-export type SessionEnd = { cause: 'command' | 'tab-closed' | 'disconnected' | 'extension-gone' | 'relay-lost', detail: string };
+export type SessionEnd = { cause: 'command' | 'tab-closed' | 'disconnected' | 'rejected' | 'extension-gone' | 'relay-lost', detail: string };
 export interface ExtensionSession {
   // Undefined for an extension that says nothing about itself (an older one).
   readonly info: ExtensionInfo | undefined;
@@ -97,6 +97,9 @@ export function sessionEnd(code: number, reason: string): SessionEnd {
     return { cause: 'tab-closed', detail: 'it has no tab left (this version of the extension does not say why)' };
   if (code === 1000 && reason === 'User disconnected')
     return { cause: 'disconnected', detail: 'the user disconnected it in the extension, and keeps its tabs' };
+  // The connect page's own words, see rejectClient() there. The session never started.
+  if (code === 1000 && /^(Invalid token provided|Failed to parse client version|Client requires newer extension version)\.$/.test(reason))
+    return { cause: 'rejected', detail: reason };
   if (code === 1000 && /cancelled in Chrome$/.test(reason))
     return { cause: 'extension-gone', detail: reason };
   if (code === 1000)
@@ -169,6 +172,8 @@ export class CDPRelayServer implements ExtensionSession {
     debugLogger('Waiting for incoming extension connection');
     const timeout = extensionConnectionTimeout();
     let established = false;
+    let timedOut = false;
+    let timeoutTimer: NodeJS.Timeout | undefined;
     // If the first connect page sees no response after 10s, open one fresh page against
     // the same relay endpoint. All background operations are bounded, so this recovers a
     // transient stuck message without restarting Chrome or the extension.
@@ -186,15 +191,20 @@ export class CDPRelayServer implements ExtensionSession {
           await this._extensionConnectionPromise;
           await this._handler.ready();
         })(),
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error(
-            `Extension connection timeout after ${timeout}ms. Automatic recovery retry failed; reload the Playwright MCP Bridge extension at chrome://extensions and retry.`)), timeout)),
+        new Promise<never>((_, reject) => {
+          timeoutTimer = setTimeout(() => {
+            timedOut = true;
+            reject(new Error(`Extension connection timeout after ${timeout}ms. Automatic recovery retry failed; reload the Playwright MCP Bridge extension at chrome://extensions and retry.`));
+          }, timeout);
+        }),
       ]);
       established = true;
       this._attempt.record('initialized');
     } catch (error) {
-      this._attempt.record('timeout');
+      this._attempt.record(timedOut ? 'timeout' : 'failed');
       throw error;
     } finally {
+      clearTimeout(timeoutTimer);
       clearTimeout(recoveryTimer);
     }
     debugLogger('Extension connection established');
@@ -266,7 +276,28 @@ export class CDPRelayServer implements ExtensionSession {
       shell: false,
       stdio: 'ignore',
     });
-    launcher.on('error', () => this._attempt.record('launch-failed'));
+    launcher.on('error', error => this._onLaunchFailed(`Browser failed to launch: ${error.message}`, recoveryAttempt));
+    // Handing the page off to an already running browser exits with code 0 on Linux.
+    // Hand-off codes elsewhere are unverified, and that includes a Windows browser
+    // driven from WSL, so other platforms keep waiting for the handshake timeout.
+    if (os.platform() === 'linux' && !executablePath.toLowerCase().endsWith('.exe')) {
+      launcher.on('exit', (code, signal) => {
+        if (code || signal)
+          this._onLaunchFailed(`Browser exited during launch with ${signal ? `signal ${signal}` : `code ${code}`}. Make sure it can start on this machine, e.g. that a display is available.`, recoveryAttempt);
+      });
+    }
+  }
+
+  private _onLaunchFailed(message: string, recoveryAttempt: boolean) {
+    // The launcher may be the browser itself and exit long after the handshake. Never
+    // touch a connection that is already accepted, nor an attempt that is already over.
+    if (this._extensionConnectionPromise.isDone())
+      return;
+    debugLogger(message);
+    this._attempt.record('launch-failed');
+    // The recovery page only replaces the first one, which may still connect.
+    if (!recoveryAttempt)
+      this._closeExtensionConnection(message);
   }
 
   async endTabs(params: any): Promise<any> {
@@ -344,8 +375,9 @@ export class CDPRelayServer implements ExtensionSession {
   }
 
   private _closeCDPConnection(reason: string) {
+    // A close reason is limited to 123 bytes, and `ws` throws when it is longer.
     if (this._cdpConnection?.readyState === ws.OPEN)
-      this._cdpConnection.close(1000, reason);
+      this._cdpConnection.close(1000, Buffer.from(reason).subarray(0, 120).toString());
   }
 
   private _handleExtensionConnection(ws: WebSocket): void {
