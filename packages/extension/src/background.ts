@@ -52,6 +52,36 @@ function asksNothing(connectUrl: string | undefined): boolean {
   return !!task || !!background;
 }
 
+// On a cold start Chrome can open the connect page before it has enabled this extension. That tab
+// shows ERR_BLOCKED_BY_CLIENT and runs none of our code, so the client would wait for the relay's
+// 12s recovery page. Reload each such tab once. A page that did load has an extension context and
+// is left alone: it may be waiting for the user's approval.
+export async function reloadBlockedConnectPages(): Promise<void> {
+  const connectPagePrefix = chrome.runtime.getURL('connect.html') + '?';
+  const reloaded = new Set<number>();
+  // The tab may still be loading when the worker starts, so check a few times.
+  for (const delay of [0, 250, 750, 2_000]) {
+    if (delay)
+      await new Promise(resolve => setTimeout(resolve, delay));
+    try {
+      const tabs = (await chrome.tabs.query({})).filter(tab => tab.status === 'complete' && tab.url?.startsWith(connectPagePrefix)
+          && Number(new URL(tab.url).searchParams.get('expires')) > Date.now());
+      if (!tabs.length)
+        continue;
+      const contexts = await chrome.runtime.getContexts({ contextTypes: [chrome.runtime.ContextType.TAB] });
+      const loadedTabIds = new Set(contexts.map(context => context.tabId));
+      for (const { id } of tabs) {
+        if (id === undefined || loadedTabIds.has(id) || reloaded.has(id))
+          continue;
+        reloaded.add(id);
+        await chrome.tabs.reload(id).catch(() => {});
+      }
+    } catch (error: any) {
+      debugLog('Error reloading blocked connect pages:', error);
+    }
+  }
+}
+
 export class PlaywrightExtension {
   // Multiple concurrent clients can share one Chrome profile — each connection gets
   // its own ConnectedTabGroup (its own Chrome tab group), so a new client no longer
@@ -86,6 +116,7 @@ export class PlaywrightExtension {
         void this._frontTabs.giveBack(tab.id!);
     });
     chrome.action.onClicked.addListener(this._onActionClicked.bind(this));
+    void reloadBlockedConnectPages();
   }
 
   // Promise-based message handling is not supported in Chrome: https://issues.chromium.org/issues/40753031

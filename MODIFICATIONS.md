@@ -17,5 +17,11 @@ excluded. Recovery never calls `chrome.runtime.reload()`: one stalled request
 must not disconnect unrelated clients. A persistently unresponsive worker still
 fails explicitly and requires operator intervention.
 
-Tests: `bun test tests/rechrome/bridge-{attempt,recovery}.test.ts`, plus the
-concurrent-client and expired-page scenarios in `tests/extension/concurrent-clients.spec.ts`.
+When a connection starts Chrome, the connection page can open before the extension
+is enabled and stay on an `ERR_BLOCKED_BY_CLIENT` error page. On startup the
+background worker reloads such pages once, while their deadline is in the future.
+Pages that did load have an extension context and are never reloaded.
+
+Tests: `bun test tests/rechrome/bridge-{attempt,cold-start,recovery}.test.ts`, plus the
+concurrent-client and expired-page scenarios in `tests/extension/concurrent-clients.spec.ts`
+and `tests/extension/cold-start.spec.ts`.

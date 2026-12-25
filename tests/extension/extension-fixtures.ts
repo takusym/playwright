@@ -28,7 +28,8 @@ import type { StartClient } from '../mcp/fixtures';
 
 export type BrowserWithExtension = {
   userDataDir: string;
-  launch: (mode?: 'disable-extension' | 'cdp-unpacked') => Promise<BrowserContext>;
+  // `beforeLoad` runs in 'cdp-unpacked' mode while Chrome is up but the extension is not loaded yet.
+  launch: (mode?: 'disable-extension' | 'cdp-unpacked', beforeLoad?: (browserContext: BrowserContext) => Promise<void>) => Promise<BrowserContext>;
 };
 
 export type CliResult = {
@@ -87,7 +88,7 @@ export const test = base.extend<TestFixtures, WorkerFixtures & ExtensionTestOpti
     await fs.mkdir(path.join(userDataDir, 'Default', 'Extensions', extensionId), { recursive: true });
     await use({
       userDataDir,
-      launch: async (mode?: 'disable-extension' | 'cdp-unpacked') => {
+      launch: async (mode, beforeLoad) => {
         // 'cdp-unpacked' installs via CDP Extensions.loadUnpacked, which behaves
         // like the chrome://extensions GUI install — unlike --load-extension, the
         // extension survives chrome.runtime.reload().
@@ -111,6 +112,7 @@ export const test = base.extend<TestFixtures, WorkerFixtures & ExtensionTestOpti
           process.env.PLAYWRIGHT_MCP_EXECUTABLE_PATH = path.join(__dirname, 'open-in-running-chrome.js');
 
         if (mode === 'cdp-unpacked') {
+          await beforeLoad?.(browserContext);
           const cdp = await browserContext.browser()!.newBrowserCDPSession();
           await cdp.send('Extensions.loadUnpacked', { path: pathToExtension });
           await cdp.detach();
