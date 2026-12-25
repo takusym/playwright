@@ -40,6 +40,52 @@ test(`connect page blocked before the extension was enabled is reloaded`, async 
   });
 });
 
+// A program opens such a session while the user works in another tab.
+test(`a background session whose connect page was blocked stays behind the user's tab`, async ({ browserWithExtension, cli, server, protocolVersion }) => {
+  test.skip(protocolVersion === 1, 'rech uses protocol v2');
+  test.slow();
+  // The token outlives this Chrome. The next one starts without the extension.
+  const firstContext = await browserWithExtension.launch();
+  const statusPage = await firstContext.newPage();
+  await statusPage.goto(`chrome-extension://${extensionId}/status.html`);
+  const [, token] = (await statusPage.locator('.auth-token-code').textContent())!.split('=');
+  await firstContext.close();
+
+  let pagesOpened = 0;
+  let extensionLoadedAt = 0;
+  let opening: ReturnType<typeof cli>;
+  const browserContext = await browserWithExtension.launch('cdp-unpacked', async browserContext => {
+    const usersPage = await browserContext.newPage();
+    await usersPage.goto(server.PREFIX + '/users-own');
+    browserContext.on('page', () => { ++pagesOpened; });
+    const connectPagePromise = browserContext.waitForEvent('page');
+    opening = cli(['open', server.PREFIX + '/a'], { env: {
+      PWTEST_EXTENSION_USER_DATA_DIR: browserWithExtension.userDataDir,
+      PLAYWRIGHT_MCP_EXTENSION: '1',
+      PLAYWRIGHT_MCP_EXTENSION_TOKEN: token,
+      PLAYWRIGHT_MCP_EXTENSION_SESSION: JSON.stringify({ session: 'test-session', graceMs: 2_000, policy: 'all', background: true }),
+      PLAYWRIGHT_MCP_BACKGROUND: '1',
+    } });
+    const connectPage = await connectPagePromise;
+    await expect.poll(() => connectPage.url()).toBe('chrome-error://chromewebdata/');
+    await usersPage.bringToFront();
+    extensionLoadedAt = Date.now();
+  });
+
+  const { output, error } = await opening!;
+  expect(error).toBe('');
+  const openPaths = () => browserContext.pages().map(page => new URL(page.url()).pathname).filter(path => path !== 'blank').sort();
+  expect(openPaths()).toEqual(['/a', '/users-own']);
+  expect(pagesOpened, 'pages opened by the relay').toBe(1);
+  const [front] = await browserContext.serviceWorkers()[0].evaluate(() => (globalThis as any).chrome.tabs.query({ active: true }));
+  expect(front.url).toBe(server.PREFIX + '/users-own');
+  expect(front.lastAccessed, 'no other tab came to the front since').toBeLessThanOrEqual(extensionLoadedAt);
+
+  // The reloaded page became the session's tab, so it closes once the session is lost.
+  process.kill(Number(output.match(/opened with pid (\d+)/)![1]), 'SIGKILL');
+  await expect.poll(openPaths, { timeout: 20_000 }).toEqual(['/users-own']);
+});
+
 // The first page is reloaded and the relay opens its recovery page at about the same time. The relay
 // accepts one connection, so closing the page that is getting it would end the session.
 test(`recovery page gives way to the first page while that one is connecting`, async ({ browserWithExtension, server, protocolVersion }) => {

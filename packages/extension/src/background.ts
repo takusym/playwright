@@ -188,7 +188,9 @@ export class PlaywrightExtension {
         || !/^[0-9a-f-]{36}$/.test(attempt || '') || !relay) return;
     const tabs = await chrome.tabs.query({});
     await Promise.all(tabs.map(async tab => {
-      if (tab.id === undefined || tab.id === sender.tab?.id || this._isConnected(tab.id) || !tab.url) return;
+      // A page that is still connecting is closed, too: the recovery page has taken over, so it can't connect any more.
+      if (tab.id === undefined || tab.id === sender.tab?.id || !tab.url || [...this._activeGroups].some(group => group.holds(tab.id!)))
+        return;
       const other = new URL(tab.url);
       if (other.protocol !== current.protocol || other.host !== current.host || other.pathname !== current.pathname
           || other.searchParams.get('attempt') !== attempt || other.searchParams.get('mcpRelayUrl') !== relay) return;

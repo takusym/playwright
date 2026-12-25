@@ -45,6 +45,7 @@ let sockets: FakeWebSocket[];
 let openTabs: number[];
 let navigated: Map<number, string>;
 let beforeRemove: () => Promise<void>;
+let queryGroups: () => Promise<[]>;
 let request: (tab: typeof first, protocolVersion?: number) => Promise<{ success: boolean }>;
 let allow: (tab: typeof first) => Promise<{ success: boolean }>;
 
@@ -59,21 +60,24 @@ beforeEach(async () => {
   openTabs = [1, 2];
   navigated = new Map();
   beforeRemove = async () => {};
+  queryGroups = async () => [];
   const tabs = [first, recovery];
   const event = () => ({ addListener() {}, removeListener() {} });
   const removedListeners = new Set<(tabId: number) => void>();
   const messageListeners: ((message: any, sender: any, sendResponse: (response: any) => void) => void)[] = [];
   (globalThis as any).WebSocket = FakeWebSocket;
   (globalThis as any).chrome = {
-    runtime: { id: 'test', getURL: (p: string) => 'chrome-extension://test/' + p, ContextType: { TAB: 'TAB' },
+    runtime: { id: 'test', onStartup: event(), getURL: (p: string) => 'chrome-extension://test/' + p, ContextType: { TAB: 'TAB' },
       getContexts: async () => [{ tabId: 1 }, { tabId: 2 }],
       onMessage: { addListener: (listener: any) => messageListeners.push(listener) },
     },
     action: { onClicked: event() },
+    alarms: { onAlarm: event() },
     debugger: { onEvent: event(), onDetach: event() },
-    tabGroups: { query: async () => [] },
-    windows: { update: async () => {} },
-    tabs: { onCreated: event(), onUpdated: event(), update: async () => {},
+    storage: { local: { get: async () => ({}) }, session: { get: async () => ({}), set: async () => {} } },
+    tabGroups: { query: () => queryGroups() },
+    windows: { onRemoved: event(), update: async () => {} },
+    tabs: { onCreated: event(), onUpdated: event(), onActivated: event(), onReplaced: event(), update: async () => {},
       onRemoved: { addListener: (listener: any) => removedListeners.add(listener), removeListener: (listener: any) => removedListeners.delete(listener) },
       query: async () => tabs.filter(tab => openTabs.includes(tab.id)),
       get: async (id: number) => openTabs.includes(id) ? { id, url: navigated.get(id) ?? tabs.find(tab => tab.id === id)!.url } : Promise.reject(new Error('No tab with id')),
@@ -140,6 +144,36 @@ test('the first page cannot connect while the recovery page is closing it', asyn
   await settle();
   sockets[0].accept();
   expect((await connected).success).toBe(true);
+  expect(openTabs).toEqual([2]);
+});
+
+test('the recovery page takes over from a first page that got stuck before it reached the relay', async () => {
+  const cleanups: ((groups: []) => void)[] = [];
+  queryGroups = () => new Promise(resolve => cleanups.push(resolve));
+  const firstPage = requestAndAllow(first, 2);
+  await settle();
+  expect(cleanups.length).toBe(1);
+  expect(sockets.length).toBe(0);
+  const recoveryPage = requestAndAllow(recovery, 2);
+  await settle();
+  expect(openTabs).toEqual([2]);
+
+  cleanups[0]([]);
+  expect((await firstPage).success).toBe(false);
+  await settle();
+  expect(sockets.length).toBe(1);
+  sockets[0].accept();
+  expect((await recoveryPage).success).toBe(true);
+  expect(openTabs).toEqual([2]);
+});
+
+test('a recovery page that is connected and loads again is not closed', async () => {
+  const recoveryPage = requestAndAllow(recovery, 2);
+  await settle();
+  sockets[0].accept();
+  expect((await recoveryPage).success).toBe(true);
+  expect(openTabs).toEqual([2]);
+  expect((await request(recovery)).success).toBe(true);
   expect(openTabs).toEqual([2]);
 });
 

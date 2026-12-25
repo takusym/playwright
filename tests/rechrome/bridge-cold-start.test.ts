@@ -37,16 +37,19 @@ beforeEach(async () => {
   extensionReloads = 0;
   onQuery = () => {};
   onReload = async () => {};
-  const event = { addListener() {} };
+  const event = { addListener() {}, removeListener() {} };
   (globalThis as any).chrome = {
-    runtime: { id: 'test', onMessage: event, reload: () => extensionReloads++,
+    runtime: { id: 'test', onMessage: event, onStartup: event, reload: () => extensionReloads++,
       ContextType: { TAB: 'TAB' },
       getURL: (p: string) => 'chrome-extension://test/' + p,
       getContexts: async () => loadedTabIds.map(tabId => ({ tabId })),
     },
     action: { onClicked: event },
+    alarms: { onAlarm: event },
+    storage: { local: { get: async () => ({}) }, session: { get: async () => ({}), set: async () => {} } },
+    windows: { onRemoved: event },
     tabGroups: { query: async () => [] },
-    tabs: { onRemoved: event,
+    tabs: { onRemoved: event, onReplaced: event, onUpdated: event, onActivated: event, onCreated: event,
       query: async () => {
         onQuery(++checks);
         return tabs.map(tab => ({ ...tab }));
