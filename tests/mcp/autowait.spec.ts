@@ -37,3 +37,39 @@ test('racy navigation destroys context', async ({ client, server }) => {
     page: expect.stringContaining(`about:blank`),
   });
 });
+
+test('waits for the requested time after an action', async ({ client, server }) => {
+  server.setContent('/data', 'data', 'text/plain');
+  server.setContent('/', `
+    <button onclick="fetch('/data').then(r => r.text())">Submit</button>
+    <script>
+      window.delays = [];
+      const originalSetTimeout = window.setTimeout;
+      window.setTimeout = (callback, delay) => {
+        window.delays.push(delay);
+        return originalSetTimeout(callback, delay);
+      };
+    </script>
+  `, 'text/html');
+
+  await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.PREFIX },
+  });
+
+  await client.callTool({
+    name: 'browser_click',
+    arguments: {
+      element: 'Submit button',
+      target: 'e2',
+    },
+  });
+
+  // Once after the click, once more after the request it has started.
+  expect(await client.callTool({
+    name: 'browser_evaluate',
+    arguments: { function: '() => window.delays.join()' },
+  })).toHaveResponse({
+    result: `"500,500"`,
+  });
+});
