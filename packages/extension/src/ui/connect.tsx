@@ -124,7 +124,8 @@ const ConnectApp: React.FC = () => {
       // Read the token before the background can close the first page of this attempt. If a page that is
       // being closed is the first to use localStorage, Chrome gives it an empty one, and every extension
       // page in the process then shares that. The token would look missing and a new one would be made.
-      const expectedToken = getOrCreateAuthToken();
+      // The comparison below reads it again, because the user may have replaced it by then.
+      getOrCreateAuthToken();
       // The background decides per protocolVersion: v1 opens the relay WS
       // immediately (the daemon expects a prompt connection); v2 just records
       // the descriptor and defers the WS until the user clicks Allow.
@@ -150,6 +151,7 @@ const ConnectApp: React.FC = () => {
         return;
       }
 
+      const expectedToken = getOrCreateAuthToken();
       const token = params.get('token');
       if (token === expectedToken) {
         // Pass the freshly parsed name — setClientInfo above hasn't applied yet.

@@ -153,6 +153,33 @@ test(`recovery page connects when the first page is closed before it has read th
   expect((await connection).readyState).toBe(1 /* OPEN */);
 });
 
+test(`a token that the user replaces while the page connects is no longer valid`, async ({ browserWithExtension, server, protocolVersion }) => {
+  const browserContext = await browserWithExtension.launch();
+  const statusPage = await browserContext.newPage();
+  await statusPage.goto(`chrome-extension://${extensionId}/status.html`);
+  const [, token] = (await statusPage.locator('.auth-token-code').textContent())!.split('=');
+
+  // Holds back what the worker says until there is a new token.
+  await browserContext.addInitScript(() => {
+    const { runtime } = (window as any).chrome;
+    const sendMessage = runtime.sendMessage;
+    runtime.sendMessage = async (message: any) => {
+      const response = await sendMessage(message);
+      if (message.type === 'connectionRequested')
+        await new Promise(resolve => { (window as any).__goOn = resolve; });
+      return response;
+    };
+  });
+  const connectPage = await browserContext.newPage();
+  const params = new URLSearchParams({ mcpRelayUrl: `ws://127.0.0.1:${server.PORT}/ws`, protocolVersion: String(protocolVersion), token, client: '{"name":"test"}' });
+  await connectPage.goto(`chrome-extension://${extensionId}/connect.html?${params}`);
+  await connectPage.waitForFunction(() => (window as any).__goOn);
+  await statusPage.getByRole('button', { name: 'Generate new token' }).click();
+  await expect(statusPage.locator('.auth-token-code')).not.toContainText(token);
+  await connectPage.evaluate(() => (window as any).__goOn());
+  await expect(connectPage.getByText('Invalid token provided.')).toBeVisible();
+});
+
 test(`connect page waiting for approval is not reloaded when the worker restarts`, async ({ browserWithExtension }) => {
   const browserContext = await browserWithExtension.launch();
   const connectPage = await browserContext.newPage();
