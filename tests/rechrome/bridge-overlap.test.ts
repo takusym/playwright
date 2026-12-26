@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { beforeEach, expect, test } from 'bun:test';
+import { afterAll, beforeEach, expect, test } from 'bun:test';
 
 // After a slow cold start the reloaded first page and the relay's recovery page can be live at the
 // same time. The relay accepts one connection, so closing the page that has it ends the session.
@@ -55,6 +55,10 @@ const requestAndAllow = async (tab: typeof first, protocolVersion: number) => {
   return response.success ? await allow(tab) : response;
 };
 
+// Bun runs all test files in one process.
+const realWebSocket = globalThis.WebSocket;
+afterAll(() => { globalThis.WebSocket = realWebSocket; });
+
 beforeEach(async () => {
   sockets = [];
   openTabs = [1, 2];
@@ -63,16 +67,16 @@ beforeEach(async () => {
   queryGroups = async () => [];
   const tabs = [first, recovery];
   const event = () => ({ addListener() {}, removeListener() {} });
-  const removedListeners = new Set<(tabId: number) => void>();
+  const removedListeners = new Set<(tabId: number, info: any) => void>();
   const messageListeners: ((message: any, sender: any, sendResponse: (response: any) => void) => void)[] = [];
   (globalThis as any).WebSocket = FakeWebSocket;
   (globalThis as any).chrome = {
-    runtime: { id: 'test', onStartup: event(), getURL: (p: string) => 'chrome-extension://test/' + p, ContextType: { TAB: 'TAB' },
+    runtime: { id: 'test', onStartup: event(), onInstalled: event(), getURL: (p: string) => 'chrome-extension://test/' + p, ContextType: { TAB: 'TAB' },
       getContexts: async () => [{ tabId: 1 }, { tabId: 2 }],
       onMessage: { addListener: (listener: any) => messageListeners.push(listener) },
     },
     action: { onClicked: event() },
-    alarms: { onAlarm: event() },
+    alarms: { onAlarm: event(), create: async () => {}, clear: async () => {} },
     debugger: { onEvent: event(), onDetach: event() },
     storage: { local: { get: async () => ({}) }, session: { get: async () => ({}), set: async () => {} } },
     tabGroups: { query: () => queryGroups() },
@@ -85,7 +89,7 @@ beforeEach(async () => {
         await beforeRemove();
         openTabs = openTabs.filter(openTab => openTab !== id);
         for (const listener of removedListeners)
-          listener(id);
+          listener(id, { windowId: 1, isWindowClosing: false });
       },
     },
   };

@@ -20,6 +20,7 @@ import { RelayConnection, debugLog } from './relayConnection';
 interface PendingEntry {
   connect(): Promise<RelayConnection>;
   close(reason: string): void;
+  isGone(): Promise<boolean>;
 }
 
 class EagerPending implements PendingEntry {
@@ -38,10 +39,15 @@ class EagerPending implements PendingEntry {
   close(reason: string): void {
     this._connection.close(reason);
   }
+
+  // rechrome: it is off the list as soon as its client is gone.
+  async isGone(): Promise<boolean> {
+    return false;
+  }
 }
 
 class DeferredPending implements PendingEntry {
-  constructor(private _open: () => Promise<RelayConnection>) {}
+  constructor(private _mcpRelayUrl: string, private _open: () => Promise<RelayConnection>) {}
 
   async connect(): Promise<RelayConnection> {
     return this._open();
@@ -49,14 +55,41 @@ class DeferredPending implements PendingEntry {
 
   close(_reason: string): void {
   }
+
+  // rechrome: whether nobody listens at the client's port any more. A relay that is there lets everybody in, and sends
+  // them away again when they come for another path.
+  async isGone(): Promise<boolean> {
+    const socket = new WebSocket(new URL('/', this._mcpRelayUrl));
+    const isGone = await new Promise<boolean>(resolve => {
+      socket.onopen = () => resolve(false);
+      socket.onerror = () => resolve(true);
+      setTimeout(resolve, 1000, false);
+    });
+    socket.close();
+    return isGone;
+  }
 }
 
 export class PendingConnections {
   private _map = new Map<number, PendingEntry>();
+  private _gone = new WeakSet<PendingEntry>();
   // The page that may connect to each relay. A relay accepts one connection in its lifetime, but
   // after a slow cold start both the first page and the relay's recovery page can be live. Without
   // an owner, one of them could close the other while the relay is already bound to it.
   private _owners = new Map<string, { tabId: number, connected?: Promise<boolean> }>();
+
+  // rechrome: whether a client may still connect through one of the pages. How long that takes is up to the user.
+  get isWaiting(): boolean {
+    return [...this._map.values()].some(entry => !this._gone.has(entry));
+  }
+
+  // rechrome: a page doesn't hear that its client is gone, and stays open.
+  async findGone(): Promise<void> {
+    await Promise.all([...this._map.values()].map(async entry => {
+      if (await entry.isGone())
+        this._gone.add(entry);
+    }));
+  }
 
   constructor() {
     chrome.tabs.onRemoved.addListener(this._onTabRemoved.bind(this));
@@ -68,7 +101,7 @@ export class PendingConnections {
   async create(selectorTabId: number, mcpRelayUrl: string, protocolVersion: number): Promise<void> {
     const open = () => this._open(selectorTabId, mcpRelayUrl, protocolVersion);
     if (protocolVersion !== 1) {
-      this._map.set(selectorTabId, new DeferredPending(open));
+      this._map.set(selectorTabId, new DeferredPending(mcpRelayUrl, open));
       return;
     }
     const entry = new EagerPending(await open());
@@ -121,7 +154,7 @@ export class PendingConnections {
   }
 }
 
-async function openRelayConnection(mcpRelayUrl: string, protocolVersion: number): Promise<RelayConnection> {
+export async function openRelayConnection(mcpRelayUrl: string, protocolVersion: number): Promise<RelayConnection> {
   let socket: WebSocket | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
