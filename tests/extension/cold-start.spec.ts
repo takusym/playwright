@@ -110,6 +110,49 @@ test(`recovery page gives way to the first page while that one is connecting`, a
   expect((await connection).readyState).toBe(1 /* OPEN */);
 });
 
+// Chrome enables the extension only after the recovery page has opened, so both pages load together.
+test(`recovery page connects when the first page is closed before it has read the token`, async ({ browserWithExtension, server, protocolVersion }) => {
+  // The token outlives this Chrome. In the next one no page has read it yet.
+  const firstContext = await browserWithExtension.launch();
+  const statusPage = await firstContext.newPage();
+  await statusPage.goto(`chrome-extension://${extensionId}/status.html`);
+  const [, token] = (await statusPage.locator('.auth-token-code').textContent())!.split('=');
+  await firstContext.close();
+
+  const browserContext = await browserWithExtension.launch();
+  await browserContext.addInitScript(() => {
+    if (window.name === 'first')
+      window.stop(); // The first page has not got to its own script yet.
+    if (!location.search.includes('recoveryAttempt=1'))
+      return;
+    const { runtime } = (window as any).chrome;
+    const sendMessage = runtime.sendMessage;
+    runtime.sendMessage = (message: any) => {
+      const response = sendMessage(message);
+      if (message.type === 'connectionRequested') {
+        // Both pages run in one thread. Keep it busy while the worker closes the first page, then read the token there.
+        const end = performance.now() + 1_000;
+        while (performance.now() < end) {}
+        window.open('', 'first')!.localStorage.getItem('auth-token');
+      }
+      return response;
+    };
+  });
+  const connection = server.waitForWebSocket();
+  const params = new URLSearchParams({ mcpRelayUrl: `ws://127.0.0.1:${server.PORT}/ws`, protocolVersion: String(protocolVersion), token, client: '{"name":"test"}', attempt: '00000000-0000-4000-8000-000000000001' });
+  const recoveryPage = await browserContext.newPage();
+  await recoveryPage.goto(`chrome-extension://${extensionId}/manifest.json`);
+  const firstPagePromise = browserContext.waitForEvent('page');
+  await recoveryPage.evaluate(url => { window.open(url, 'first'); }, `connect.html?${params}`);
+  const firstPage = await firstPagePromise;
+  await expect.poll(() => firstPage.url()).toContain('connect.html');
+  await recoveryPage.goto(`chrome-extension://${extensionId}/connect.html?${params}&recoveryAttempt=1`);
+
+  await expect(recoveryPage.getByText('"test" connected.')).toBeVisible();
+  await expect.poll(() => firstPage.isClosed()).toBe(true);
+  expect((await connection).readyState).toBe(1 /* OPEN */);
+});
+
 test(`connect page waiting for approval is not reloaded when the worker restarts`, async ({ browserWithExtension }) => {
   const browserContext = await browserWithExtension.launch();
   const connectPage = await browserContext.newPage();

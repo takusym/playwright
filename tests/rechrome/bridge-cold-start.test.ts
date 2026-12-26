@@ -28,6 +28,7 @@ let extensionReloads: number;
 let checks: number;
 let onQuery: (check: number) => void;
 let onReload: () => Promise<void>;
+let background: typeof import('../../packages/extension/src/background');
 let reloadBlockedConnectPages: () => Promise<void>;
 
 beforeEach(async () => {
@@ -62,7 +63,8 @@ beforeEach(async () => {
   };
   // Run the delayed checks right away.
   (globalThis as any).setTimeout = (callback: () => void) => queueMicrotask(callback);
-  ({ reloadBlockedConnectPages } = await import('../../packages/extension/src/background'));
+  background = await import('../../packages/extension/src/background');
+  ({ reloadBlockedConnectPages } = background);
   // The module creates an instance of its own. Let that one finish while there are no tabs.
   await new Promise(resolve => realSetTimeout(resolve, 0));
   checks = 0;
@@ -77,6 +79,13 @@ test('reloads a blocked connect page once, even if it stays blocked', async () =
   await reloadBlockedConnectPages();
   expect(reloads).toEqual([1, 2]);
   expect(extensionReloads).toBe(0);
+});
+
+test('the worker looks for blocked pages when it starts', async () => {
+  tabs = [{ id: 1, url: later(), status: 'complete' }];
+  new background.PlaywrightExtension();
+  await new Promise(resolve => realSetTimeout(resolve, 0));
+  expect(reloads).toEqual([1]);
 });
 
 test('leaves every other tab alone', async () => {

@@ -23,7 +23,9 @@ page. On startup the background worker reloads such pages once, while their dead
 is in the future. Pages that did load have an extension context and are never
 reloaded. If the reloaded page and the recovery page overlap, only one may open the
 connection. The recovery page is closed when the first page connects. Otherwise it
-takes over and the first page is closed.
+takes over and the first page is closed. A connection page reads the token before it
+contacts the worker: if a page that is being closed were the first to use `localStorage`,
+Chrome would give every extension page in that process an empty one.
 
 Tests: `bun test tests/rechrome/bridge-{attempt,cold-start,overlap,recovery}.test.ts`, plus the
 concurrent-client and expired-page scenarios in `tests/extension/concurrent-clients.spec.ts`
