@@ -68,7 +68,7 @@ export class DaemonLinks {
   // `_open` starts the session that a connect page with this address would start. If it needs a window for that and
   // there is none, it says so, unless it may open the first one. `_inTheWay`: why the extension can't reload now. That
   // ends every connection, and only these sessions open again after it. `_findGone`: looks which of the clients
-  // that wait for the user are gone.
+  // that wait for the user are gone, and which connect pages have not loaded yet.
   // Listeners must be added while the worker's script runs, or the event that woke it is lost.
   constructor(private _open: (connectUrl: string, firstWindow: boolean) => Promise<{ windowless?: boolean }>, private _inTheWay: (sessions: string[]) => string | undefined, private _findGone: () => Promise<void> = async () => {}) {
     chrome.alarms.onAlarm.addListener(alarm => {

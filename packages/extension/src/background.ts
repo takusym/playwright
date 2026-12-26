@@ -74,28 +74,37 @@ const SAVED_MS = 15_000;
 // rechrome: when a window opens and Chrome adds the tabs from last time, they are there by then.
 const RESTORED_MS = 5_000;
 
+// The connect pages that Chrome blocked or is still loading, until their client gives up. A page that did
+// load has an extension context.
+async function connectPagesNotLoaded(): Promise<{ id?: number, status?: string }[]> {
+  const connectPagePrefix = chrome.runtime.getURL('connect.html') + '?';
+  const tabs = (await chrome.tabs.query({})).filter(({ url, pendingUrl }) => {
+    const address = pendingUrl || url;
+    return address?.startsWith(connectPagePrefix) && Number(new URL(address).searchParams.get('expires')) > Date.now();
+  });
+  if (!tabs.length)
+    return [];
+  const contexts = await chrome.runtime.getContexts({ contextTypes: [chrome.runtime.ContextType.TAB] });
+  const loadedTabIds = new Set(contexts.map(context => context.tabId));
+  return tabs.filter(tab => !loadedTabIds.has(tab.id!));
+}
+
 // On a cold start Chrome can open the connect page before it has enabled this extension. That tab
 // shows ERR_BLOCKED_BY_CLIENT and runs none of our code, so the client would wait for the relay's
-// 12s recovery page. Reload each such tab once. A page that did load has an extension context and
-// is left alone: it may be waiting for the user's approval.
-export async function reloadBlockedConnectPages(): Promise<void> {
-  const connectPagePrefix = chrome.runtime.getURL('connect.html') + '?';
+// 12s recovery page. Reload each such tab once. A page that did load is left alone: it may be
+// waiting for the user's approval.
+export async function reloadBlockedConnectPages(onReload: (tabId: number) => void): Promise<void> {
   const reloaded = new Set<number>();
   // The tab may still be loading when the worker starts, so check a few times.
   for (const delay of [0, 250, 750, 2_000]) {
     if (delay)
       await new Promise(resolve => setTimeout(resolve, delay));
     try {
-      const tabs = (await chrome.tabs.query({})).filter(tab => tab.status === 'complete' && tab.url?.startsWith(connectPagePrefix)
-          && Number(new URL(tab.url).searchParams.get('expires')) > Date.now());
-      if (!tabs.length)
-        continue;
-      const contexts = await chrome.runtime.getContexts({ contextTypes: [chrome.runtime.ContextType.TAB] });
-      const loadedTabIds = new Set(contexts.map(context => context.tabId));
-      for (const { id } of tabs) {
-        if (id === undefined || loadedTabIds.has(id) || reloaded.has(id))
+      for (const { id, status } of await connectPagesNotLoaded()) {
+        if (id === undefined || status !== 'complete' || reloaded.has(id))
           continue;
         reloaded.add(id);
+        onReload(id);
         void chrome.tabs.reload(id).catch(() => {}); // The tab may be closed already.
       }
     } catch (error: any) {
@@ -132,7 +141,12 @@ export class PlaywrightExtension {
   // notes that there are none.
   private _lastClosed = { at: 0, pinned: false };
   // rechrome: the daemon opens sessions over these, without the connect page.
-  private _daemonLinks = new DaemonLinks((connectUrl, firstWindow) => this._openForDaemon(connectUrl, firstWindow), sessions => this._inTheWay(sessions), () => this._pendingConnections.findGone());
+  private _daemonLinks = new DaemonLinks((connectUrl, firstWindow) => this._openForDaemon(connectUrl, firstWindow), sessions => this._inTheWay(sessions), async () => {
+    // The link can be up before the worker has found the page that Chrome blocked while it started.
+    for (const { id } of await connectPagesNotLoaded())
+      this._loading.set(id!, this._loading.get(id!) ?? Date.now());
+    await this._pendingConnections.findGone();
+  });
   private _tokenChanges = 0;
   // rechrome: the connections of `rech session leftovers`.
   private _listing = new Set<RelayConnection>();
@@ -158,7 +172,7 @@ export class PlaywrightExtension {
     chrome.tabs.onRemoved.addListener((_tabId, { windowId, isWindowClosing }) => { emptied = isWindowClosing ? undefined : windowId; });
     chrome.windows.onRemoved.addListener(windowId => { this._lastClosed = { at: Date.now(), pinned: windowId !== emptied }; }, { windowTypes: ['normal'] });
     chrome.action.onClicked.addListener(this._onActionClicked.bind(this));
-    void reloadBlockedConnectPages();
+    void reloadBlockedConnectPages(tabId => this._loading.set(tabId, Date.now()));
   }
 
   // Promise-based message handling is not supported in Chrome: https://issues.chromium.org/issues/40753031

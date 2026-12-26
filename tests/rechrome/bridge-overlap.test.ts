@@ -42,12 +42,14 @@ class FakeWebSocket {
 }
 
 let sockets: FakeWebSocket[];
+let tabs: { id: number, windowId: number, url: string }[];
 let openTabs: number[];
 let navigated: Map<number, string>;
 let beforeRemove: () => Promise<void>;
 let queryGroups: () => Promise<[]>;
 let request: (tab: typeof first, protocolVersion?: number) => Promise<{ success: boolean }>;
 let allow: (tab: typeof first) => Promise<{ success: boolean }>;
+let extension: any;
 
 const settle = () => new Promise(resolve => setTimeout(resolve, 0));
 const requestAndAllow = async (tab: typeof first, protocolVersion: number) => {
@@ -65,8 +67,9 @@ beforeEach(async () => {
   navigated = new Map();
   beforeRemove = async () => {};
   queryGroups = async () => [];
-  const tabs = [first, recovery];
+  tabs = [first, recovery];
   const event = () => ({ addListener() {}, removeListener() {} });
+  const createdListeners: ((tab: any) => void)[] = [];
   const removedListeners = new Set<(tabId: number, info: any) => void>();
   const messageListeners: ((message: any, sender: any, sendResponse: (response: any) => void) => void)[] = [];
   (globalThis as any).WebSocket = FakeWebSocket;
@@ -80,8 +83,10 @@ beforeEach(async () => {
     debugger: { onEvent: event(), onDetach: event() },
     storage: { local: { get: async () => ({}) }, session: { get: async () => ({}), set: async () => {} } },
     tabGroups: { query: () => queryGroups() },
+    webNavigation: { onCreatedNavigationTarget: event() },
     windows: { onRemoved: event(), update: async () => {} },
-    tabs: { onCreated: event(), onUpdated: event(), onActivated: event(), onReplaced: event(), update: async () => {},
+    tabs: { onUpdated: event(), onActivated: event(), onReplaced: event(), update: async () => {},
+      onCreated: { addListener: (listener: any) => createdListeners.push(listener), removeListener() {} },
       onRemoved: { addListener: (listener: any) => removedListeners.add(listener), removeListener: (listener: any) => removedListeners.delete(listener) },
       query: async () => tabs.filter(tab => openTabs.includes(tab.id)),
       get: async (id: number) => openTabs.includes(id) ? { id, url: navigated.get(id) ?? tabs.find(tab => tab.id === id)!.url } : Promise.reject(new Error('No tab with id')),
@@ -95,7 +100,10 @@ beforeEach(async () => {
   };
   const { PlaywrightExtension } = await import('../../packages/extension/src/background');
   messageListeners.length = 0;
-  new PlaywrightExtension();
+  createdListeners.length = 0;
+  extension = new PlaywrightExtension();
+  for (const tab of tabs)
+    createdListeners[0](tab);
   const send = (tab: typeof first, message: any) => new Promise<any>(resolve => messageListeners[0](message, { tab, url: tab.url }, resolve));
   request = (tab, protocolVersion = 2) => send(tab, { type: 'connectionRequested', mcpRelayUrl: relay, protocolVersion, recoveryAttempt: tab === recovery });
   allow = tab => send(tab, { type: 'connectToTab', clientName: 'test' });
@@ -202,4 +210,56 @@ test('another page can connect after the first page failed to', async () => {
   await settle();
   sockets[1].accept();
   expect((await duplicatePage).success).toBe(true);
+});
+
+// Until both are done, the extension must not reload itself. After that, nothing may be left that keeps it from doing so.
+for (const [what, meanwhile] of [
+  ['the first page connects', () => sockets[0].accept()],
+  ['the first page fails', () => sockets[0].onerror!()],
+  ['the user closes the first page', () => (globalThis as any).chrome.tabs.remove(1).then(() => sockets[0].onerror!())],
+] as [string, () => unknown][]) {
+  test(`once the client is gone, neither page is in the way of a reload (${what})`, async () => {
+    const pages = [requestAndAllow(first, 2)];
+    await settle();
+    pages.push(requestAndAllow(recovery, 2));
+    await settle();
+    expect(extension._inTheWay([])).toBe('A session is just starting');
+    await meanwhile();
+    await settle();
+    sockets[1]?.accept();
+    await Promise.all(pages);
+    expect(extension._inTheWay([])).toBe('Another client is connected');
+    sockets.at(-1)!.close();
+    expect(extension._inTheWay([])).toBeUndefined();
+  });
+}
+
+// The daemon's request can take so long that the relay opens the connect page, too. The relay lets in who comes first.
+test('pages of a relay that the daemon has connected already leave its session alone', async () => {
+  const { chrome } = globalThis as any;
+  chrome.windows.getAll = async () => [{ id: 1 }];
+  chrome.tabs.create = async ({ url }: { url: string }) => {
+    tabs.push({ id: 3, windowId: 1, url });
+    openTabs.push(3);
+    return tabs.at(-1);
+  };
+  const opened = extension._openForDaemon(connect(), false);
+  await settle();
+  expect(sockets.length).toBe(1);
+  sockets[0].accept();
+  await opened;
+  expect(openTabs).toEqual([1, 2, 3]);
+
+  for (const page of [first, recovery]) {
+    const connected = requestAndAllow(page, 2);
+    await settle();
+    // The relay lets every connection in, and ends it when it has one already.
+    sockets[1].accept();
+    await settle();
+    sockets[1].close();
+    await connected;
+  }
+  expect(sockets.length).toBe(2);
+  expect(sockets[0].readyState).toBe(FakeWebSocket.OPEN);
+  expect(openTabs).toEqual([1, 3]);
 });

@@ -14,13 +14,13 @@
  * limitations under the License.
  */
 
-import { afterEach, beforeEach, expect, test } from 'bun:test';
+import { afterEach, beforeEach, expect, setSystemTime, test } from 'bun:test';
 
 const realSetTimeout = globalThis.setTimeout;
 const connect = (expires?: number) => `chrome-extension://test/connect.html?mcpRelayUrl=ws%3A%2F%2F127.0.0.1%3A12345%2Frelay${expires ? `&expires=${expires}` : ''}`;
 const later = () => connect(Date.now() + 60_000);
 
-type Tab = { id: number, url?: string, status: string };
+type Tab = { id: number, url?: string, pendingUrl?: string, status: string };
 let tabs: Tab[];
 let loadedTabIds: number[];
 let reloads: number[];
@@ -40,7 +40,7 @@ beforeEach(async () => {
   onReload = async () => {};
   const event = { addListener() {}, removeListener() {} };
   (globalThis as any).chrome = {
-    runtime: { id: 'test', onMessage: event, onStartup: event, onInstalled: event, reload: () => extensionReloads++,
+    runtime: { id: 'test', onMessage: event, onStartup: event, onInstalled: event, reload: () => extensionReloads++, getManifest: () => ({ version: '1.0.0' }),
       ContextType: { TAB: 'TAB' },
       getURL: (p: string) => 'chrome-extension://test/' + p,
       getContexts: async () => loadedTabIds.map(tabId => ({ tabId })),
@@ -64,7 +64,7 @@ beforeEach(async () => {
   // Run the delayed checks right away.
   (globalThis as any).setTimeout = (callback: () => void) => queueMicrotask(callback);
   background = await import('../../packages/extension/src/background');
-  ({ reloadBlockedConnectPages } = background);
+  reloadBlockedConnectPages = () => background.reloadBlockedConnectPages(() => {});
   // The module creates an instance of its own. Let that one finish while there are no tabs.
   await new Promise(resolve => realSetTimeout(resolve, 0));
   checks = 0;
@@ -86,6 +86,61 @@ test('the worker looks for blocked pages when it starts', async () => {
   new background.PlaywrightExtension();
   await new Promise(resolve => realSetTimeout(resolve, 0));
   expect(reloads).toEqual([1]);
+});
+
+// The daemon can ask for that as soon as the worker runs. It would close the page that is just loading.
+test('the extension does not reload itself while a page that it reloaded is loading', async () => {
+  tabs = [{ id: 1, url: later(), status: 'complete' }, { id: 2, url: later(), status: 'complete' }];
+  const extension: any = new background.PlaywrightExtension();
+  expect(extension._inTheWay([])).toBeUndefined();
+  await new Promise(resolve => realSetTimeout(resolve, 0));
+  expect([...extension._loading.keys()]).toEqual([1, 2]);
+  expect(extension._inTheWay([])).toBe('A session is just starting');
+  try {
+    // The client of the first page is gone by the time it asks. The second one stays blocked and never does.
+    const answer = await new Promise(resolve => extension._onMessage({ type: 'connectionRequested', mcpRelayUrl: 'ws://127.0.0.1:1/gone', protocolVersion: 1 }, { tab: { id: 1 } }, resolve));
+    expect(answer).toMatchObject({ success: false });
+    expect([...extension._loading.keys()]).toEqual([2]);
+    setSystemTime(Date.now() + 31_000);
+    expect(extension._inTheWay([])).toBeUndefined();
+  } finally {
+    setSystemTime();
+  }
+});
+
+// The link can be up before Chrome has shown the error in the tab.
+test('the extension does not reload itself while a connect page is blocked or loading', async () => {
+  const { local } = (globalThis as any).chrome.storage;
+  Object.assign(local, { set: async () => {}, remove: async () => {} });
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async () => ({ json: async () => ({ version: '99.0.0' }) })) as any;
+  try {
+    const extension: any = new background.PlaywrightExtension();
+    const reload = () => extension._daemonLinks._do('reload', { version: '99.0.0' });
+    await new Promise(resolve => realSetTimeout(resolve, 0)); // the worker is done with its own checks
+    for (const tab of [{ status: 'loading', url: later() }, { status: 'loading', url: '', pendingUrl: later() }, { status: 'complete', url: later() }]) {
+      extension._loading.clear();
+      tabs = [{ id: 1, ...tab }];
+      await expect(reload()).rejects.toThrow('A session is just starting');
+    }
+    expect(extensionReloads).toBe(0);
+
+    // It stays blocked. That is no reason to wait for ever.
+    setSystemTime(Date.now() + 31_000);
+    await reload();
+    expect(extensionReloads).toBe(1);
+
+    // Nor are these: a page that has loaded, and one whose client has given up.
+    setSystemTime();
+    extension._loading.clear();
+    loadedTabIds = [1];
+    tabs = [{ id: 1, url: later(), status: 'complete' }, { id: 2, url: connect(Date.now() - 1), status: 'complete' }];
+    await reload();
+    expect(extensionReloads).toBe(2);
+  } finally {
+    setSystemTime();
+    globalThis.fetch = realFetch;
+  }
 });
 
 test('leaves every other tab alone', async () => {
